@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>滲む風景</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body {
+    width:100%; height:100vh; height:100dvh; overflow:hidden;
+    background:#0d0f11; color:#e8e4dc;
+    font-family:'Hiragino Mincho ProN','Yu Mincho',serif;
+    touch-action:manipulation;
+    -webkit-user-select:none; user-select:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  #view {
+    position:fixed; inset:0; width:100%; height:100dvh;
+    display:block;
+  }
+  video { display:none; }
+
+  /* ---- 起動画面 ---- */
+  #start {
+    position:fixed; inset:0; z-index:10;
+    display:flex; flex-direction:column; justify-content:center; align-items:center;
+    gap:2.2rem; padding:2rem;
+    background:linear-gradient(170deg, #12151a 0%, #0d0f11 60%, #101317 100%);
+    transition:opacity .8s ease;
+  }
+  #start.hide { opacity:0; pointer-events:none; }
+  #start h1 {
+    font-size:2rem; font-weight:500; letter-spacing:.55em; text-indent:.55em;
+    color:#d8d2c4;
+  }
+  #start p {
+    font-size:.82rem; line-height:2; letter-spacing:.12em;
+    color:#8a8578; text-align:center; max-width:22em;
+  }
+  #startBtn {
+    font-family:inherit; font-size:.95rem; letter-spacing:.35em; text-indent:.35em;
+    color:#e8e4dc; background:none;
+    border:1px solid #55503f; border-radius:2em;
+    padding:.85em 2.6em; cursor:pointer;
+    transition:background .3s, border-color .3s;
+  }
+  #startBtn:active { background:#1d2025; border-color:#8a8578; }
+
+  /* ---- エラー画面 ---- */
+  #error {
+    position:fixed; inset:0; z-index:11;
+    display:none; flex-direction:column; justify-content:center; align-items:center;
+    gap:1.8rem; padding:2rem; background:#0d0f11;
+  }
+  #error.show { display:flex; }
+  #errorTitle { font-size:1.05rem; letter-spacing:.2em; color:#c9b8a0; }
+  #errorMsg {
+    font-size:.8rem; line-height:2.1; letter-spacing:.08em;
+    color:#948e80; max-width:24em;
+  }
+  #retryBtn {
+    font-family:inherit; font-size:.85rem; letter-spacing:.3em; text-indent:.3em;
+    color:#e8e4dc; background:none; border:1px solid #55503f; border-radius:2em;
+    padding:.7em 2.2em; cursor:pointer;
+  }
+
+  /* ---- メインUI ---- */
+  #flipBtn {
+    position:fixed; z-index:5;
+    top:calc(env(safe-area-inset-top, 0px) + 14px);
+    right:14px;
+    width:44px; height:44px; border-radius:50%;
+    border:1px solid rgba(230,225,210,.35);
+    background:rgba(15,17,20,.35);
+    color:rgba(230,225,210,.85);
+    display:none; align-items:center; justify-content:center;
+    cursor:pointer;
+    opacity:1; transition:opacity 1.2s ease;
+    backdrop-filter:blur(2px); -webkit-backdrop-filter:blur(2px);
+  }
+  #flipBtn.dim { opacity:.18; }
+  #flipBtn svg { width:22px; height:22px; }
+  #styleName {
+    position:fixed; z-index:6; left:0; right:0;
+    top:44%; text-align:center; pointer-events:none;
+    font-size:1.3rem; letter-spacing:.7em; text-indent:.7em;
+    color:rgba(235,230,218,.9);
+    text-shadow:0 0 18px rgba(0,0,0,.6);
+    opacity:0; transition:opacity .5s ease;
+  }
+  #styleName.show { opacity:1; }
+</style>
+</head>
+<body>
+
+<canvas id="view"></canvas>
+<video id="cam" playsinline muted autoplay></video>
+
+<button id="flipBtn" aria-label="カメラを切り替える">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 8v4h4"/><path d="M21 16v-4h-4"/>
+    <path d="M3.5 12a8.5 8.5 0 0 1 14.9-4.6"/>
+    <path d="M20.5 12a8.5 8.5 0 0 1-14.9 4.6"/>
+  </svg>
+</button>
+<div id="styleName"></div>
+
+<div id="start">
+  <h1>滲む風景</h1>
+  <p>カメラを窓の外や街に向けると、<br>景色が少しずつ滲んだ絵になります。<br>画面タップで質感が変わります。</p>
+  <button id="startBtn">はじめる</button>
+</div>
+
+<div id="error">
+  <div id="errorTitle"></div>
+  <div id="errorMsg"></div>
+  <button id="retryBtn">再試行</button>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ================= 要素 ================= */
+const video    = document.getElementById('cam');
+const view     = document.getElementById('view');
+const vctx     = view.getContext('2d');
+const startEl  = document.getElementById('start');
+const startBtn = document.getElementById('startBtn');
+const errorEl  = document.getElementById('error');
+const errTitle = document.getElementById('errorTitle');
+const errMsg   = document.getElementById('errorMsg');
+const retryBtn = document.getElementById('retryBtn');
+const flipBtn  = document.getElementById('flipBtn');
+const nameEl   = document.getElementById('styleName');
+
+/* ================= スタイル定義 =================
+   blendAlpha : 新フレームを重ねる濃さ(小さいほど滲む)
+   jitter     : ゆらぎ振幅(px, 表示座標系)
+   trail      : 動き軌跡の色(rgb部分)
+   trailA     : 軌跡1点の濃さ
+   decay      : 軌跡の減衰速度
+   desat      : 彩度の抜き具合(0-1)
+   tint/tintOp: 全体トーンの色と合成方法                       */
+const STYLES = [
+  { name:'霧',   blendAlpha:0.12, jitter:2.6, trail:'255,246,232', trailA:0.20,
+    decay:0.050, desat:0.32, tint:'rgba(232,238,244,0.05)', tintOp:'soft-light' },
+  { name:'琥珀', blendAlpha:0.16, jitter:1.8, trail:'255,196,120', trailA:0.24,
+    decay:0.060, desat:0.22, tint:'rgba(120,82,34,0.07)',  tintOp:'soft-light' },
+  { name:'青靄', blendAlpha:0.22, jitter:1.2, trail:'176,214,255', trailA:0.26,
+    decay:0.042, desat:0.18, tint:'rgba(12,28,48,0.10)',   tintOp:'multiply'   },
+];
+let styleIdx = 0;
+
+/* ================= 状態 ================= */
+let stream = null;
+let facing = 'environment';
+let running = false;
+
+/* 処理解像度(自動で段階的に下げる) */
+const PROC_WIDTHS = [240, 180, 140];
+let procLevel = 0;
+
+/* バッファ群 */
+let proc, pctx;     // 縮小フレーム(滲みの元)
+let trail, tctx;    // 光の軌跡レイヤ
+let mot, mctx;      // 動き検出用の極小バッファ
+let prevLuma = null;
+let firstFrame = true;
+
+/* ゆらぎ用の位相 */
+let t = 0;
+
+/* FPS計測 */
+let frameTimes = [];
+let lastTs = 0;
+
+/* ================= 画面サイズ ================= */
+function resizeView() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  view.width  = Math.round(window.innerWidth  * dpr);
+  view.height = Math.round(window.innerHeight * dpr);
+  buildBuffers();
+}
+
+function buildBuffers() {
+  const pw = PROC_WIDTHS[procLevel];
+  const ph = Math.max(2, Math.round(pw * view.height / view.width));
+
+  proc  = document.createElement('canvas'); proc.width = pw; proc.height = ph;
+  pctx  = proc.getContext('2d');
+  trail = document.createElement('canvas'); trail.width = pw; trail.height = ph;
+  tctx  = trail.getContext('2d');
+
+  const mw = Math.max(2, Math.round(pw / 2));
+  const mh = Math.max(2, Math.round(ph / 2));
+  mot  = document.createElement('canvas'); mot.width = mw; mot.height = mh;
+  mctx = mot.getContext('2d', { willReadFrequently: true });
+
+  prevLuma = null;
+  firstFrame = true;
+}
+
+window.addEventListener('resize', () => { if (running) resizeView(); });
+
+/* ================= カメラ ================= */
+async function startCamera() {
+  stopCamera();
+  const constraints = {
+    audio: false,
+    video: {
+      facingMode: { ideal: facing },
+      width:  { ideal: 1280 },
+      height: { ideal: 720 },
+    },
+  };
+  stream = await navigator.mediaDevices.getUserMedia(constraints);
+  video.srcObject = stream;
+  await video.play();
+}
+
+function stopCamera() {
+  if (stream) {
+    stream.getTracks().forEach(tr => tr.stop());
+    stream = null;
+  }
+}
+
+/* ================= エラー表示 ================= */
+function showError(err) {
+  running = false;
+  startEl.classList.add('hide');
+  flipBtn.style.display = 'none';
+  let title = 'カメラを使えませんでした';
+  let msg = '';
+  if (!window.isSecureContext) {
+    title = '安全な接続が必要です';
+    msg = 'カメラは https のページでのみ使えます。URLが https:// で始まっているか確認してください。';
+  } else if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    title = 'このブラウザは非対応です';
+    msg = 'カメラAPIに対応していません。iOSはSafari、AndroidはChromeの最新版で開いてください。';
+  } else if (err && err.name === 'NotAllowedError') {
+    title = 'カメラの許可がありません';
+    msg = 'カメラへのアクセスが拒否されています。ブラウザの設定(サイトの設定 → カメラ)で許可に変更してから、再試行してください。iOSの場合は 設定アプリ → Safari → カメラ も確認してください。';
+  } else if (err && err.name === 'NotFoundError') {
+    title = 'カメラが見つかりません';
+    msg = 'この端末で利用できるカメラが見つかりませんでした。別の端末で開くか、カメラが無効化されていないか確認してください。';
+  } else if (err && err.name === 'NotReadableError') {
+    title = 'カメラを取得できません';
+    msg = '他のアプリがカメラを使用中の可能性があります。カメラを使うアプリを閉じてから再試行してください。';
+  } else {
+    msg = '原因: ' + (err && (err.name || err.message) || '不明なエラー') + '。ページを再読み込みするか、ブラウザを再起動して試してください。';
+  }
+  errTitle.textContent = title;
+  errMsg.textContent = msg;
+  errorEl.classList.add('show');
+}
+
+/* ================= 起動 ================= */
+async function boot() {
+  errorEl.classList.remove('show');
+  try {
+    if (!window.isSecureContext) throw new Error('insecure');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
+    await startCamera();
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  startEl.classList.add('hide');
+  flipBtn.style.display = 'flex';
+  resizeView();
+  running = true;
+  frameTimes = [];
+  lastTs = 0;
+  scheduleDim();
+  try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {}); } catch (e) {}
+  requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener('click', boot);
+retryBtn.addEventListener('click', boot);
+
+/* ================= カメラ切替 ================= */
+let flipping = false;
+flipBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  if (flipping) return;
+  flipping = true;
+  facing = (facing === 'environment') ? 'user' : 'environment';
+  try {
+    await startCamera();
+    prevLuma = null;
+  } catch (err) {
+    showError(err);
+  }
+  flipping = false;
+  scheduleDim();
+});
+
+/* ボタンは操作がないと薄くなる */
+let dimTimer = null;
+function scheduleDim() {
+  flipBtn.classList.remove('dim');
+  clearTimeout(dimTimer);
+  dimTimer = setTimeout(() => flipBtn.classList.add('dim'), 4000);
+}
+
+/* ================= スタイル切替(タップ) ================= */
+let nameTimer = null;
+view.addEventListener('pointerdown', () => {
+  if (!running) return;
+  styleIdx = (styleIdx + 1) % STYLES.length;
+  nameEl.textContent = STYLES[styleIdx].name;
+  nameEl.classList.add('show');
+  clearTimeout(nameTimer);
+  nameTimer = setTimeout(() => nameEl.classList.remove('show'), 1100);
+  scheduleDim();
+});
+
+/* ================= 描画補助 ================= */
+/* video → 任意canvas に cover でクロップ描画(前面カメラは左右反転) */
+function drawVideoCover(ctx, w, h) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return false;
+  const scale = Math.max(w / vw, h / vh);
+  const dw = vw * scale, dh = vh * scale;
+  const dx = (w - dw) / 2, dy = (h - dh) / 2;
+  ctx.save();
+  if (facing === 'user') { ctx.translate(w, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(video, dx, dy, dw, dh);
+  ctx.restore();
+  return true;
+}
+
+/* ================= メインループ ================= */
+function loop(ts) {
+  if (!running) return;
+  requestAnimationFrame(loop);
+
+  /* --- FPS計測と自動解像度ダウン --- */
+  if (lastTs) {
+    frameTimes.push(ts - lastTs);
+    if (frameTimes.length >= 60) {
+      const avg = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+      frameTimes = [];
+      if (avg > 34 && procLevel < PROC_WIDTHS.length - 1) {
+        procLevel++;
+        buildBuffers();
+      }
+    }
+  }
+  lastTs = ts;
+  t += 0.016;
+
+  const S = STYLES[styleIdx];
+  const W = view.width, H = view.height;
+
+  /* --- 1. 縮小フレーム取り込み --- */
+  if (!drawVideoCover(pctx, proc.width, proc.height)) return;
+
+  /* --- 2. 動き検出(極小バッファでフレーム差分) --- */
+  drawVideoCover(mctx, mot.width, mot.height);
+  let points = null;
+  try {
+    const img = mctx.getImageData(0, 0, mot.width, mot.height);
+    const d = img.data;
+    const n = mot.width * mot.height;
+    const luma = new Uint8ClampedArray(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      luma[i] = (d[p] * 3 + d[p + 1] * 6 + d[p + 2]) * 0.1;
+    }
+    if (prevLuma) {
+      points = [];
+      const TH = 26;
+      for (let i = 0; i < n; i++) {
+        if (Math.abs(luma[i] - prevLuma[i]) > TH) {
+          points.push(i);
+          if (points.length >= 420) break;
+        }
+      }
+    }
+    prevLuma = luma;
+  } catch (e) { /* getImageData失敗時は軌跡なしで続行 */ }
+
+  /* --- 3. 軌跡レイヤ更新 --- */
+  tctx.globalCompositeOperation = 'destination-out';
+  tctx.fillStyle = 'rgba(0,0,0,' + S.decay + ')';
+  tctx.fillRect(0, 0, trail.width, trail.height);
+  if (points && points.length) {
+    tctx.globalCompositeOperation = 'lighter';
+    tctx.fillStyle = 'rgba(' + S.trail + ',' + S.trailA + ')';
+    const sx = trail.width / mot.width, sy = trail.height / mot.height;
+    for (let k = 0; k < points.length; k++) {
+      const i = points[k];
+      const x = (i % mot.width) * sx, y = ((i / mot.width) | 0) * sy;
+      tctx.fillRect(x - 1, y - 1, 3, 3);
+    }
+  }
+
+  /* --- 4. 表示: フィードバックブレンドで滲ませる --- */
+  vctx.globalCompositeOperation = 'source-over';
+  if (firstFrame) {
+    vctx.globalAlpha = 1;
+    vctx.drawImage(proc, 0, 0, W, H);
+    firstFrame = false;
+  }
+  const j = S.jitter * (view.width / 1000 + 0.6);
+  const dx = Math.sin(t * 1.7) * j + Math.sin(t * 3.9 + 1.3) * j * 0.5;
+  const dy = Math.cos(t * 1.3) * j + Math.sin(t * 3.1 + 0.7) * j * 0.5;
+  const breathe = 1 + Math.sin(t * 0.55) * 0.0022;
+  vctx.globalAlpha = S.blendAlpha;
+  vctx.drawImage(proc,
+    dx + W * (1 - breathe) / 2,
+    dy + H * (1 - breathe) / 2,
+    W * breathe, H * breathe);
+
+  /* --- 5. 軌跡を重ねる(screen: 白飛びせず光る) --- */
+  vctx.globalAlpha = 0.3;
+  vctx.globalCompositeOperation = 'screen';
+  vctx.drawImage(trail, 0, 0, W, H);
+
+  /* --- 6. トーン統一(彩度を抜く + 色を一枚のせる) --- */
+  vctx.globalAlpha = 1;
+  vctx.globalCompositeOperation = 'saturation';
+  vctx.fillStyle = 'rgba(128,128,128,' + S.desat + ')';
+  vctx.fillRect(0, 0, W, H);
+  vctx.globalCompositeOperation = S.tintOp;
+  vctx.fillStyle = S.tint;
+  vctx.fillRect(0, 0, W, H);
+  vctx.globalCompositeOperation = 'source-over';
+}
+
+/* タブ復帰時にフレーム時刻をリセット(誤った解像度ダウン防止) */
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { lastTs = 0; frameTimes = []; }
+});
+
+})();
+</script>
+</body>
+</html>
